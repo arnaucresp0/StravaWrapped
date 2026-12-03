@@ -1,330 +1,300 @@
-import requests
-from datetime import datetime, timedelta, timezone
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+"""Strava API access and Wrapped statistics.
 
-from src.token_manager import get_valid_token
+Every function that talks to Strava receives the *user's own* access token;
+there is no shared/global token anywhere.
+"""
+import logging
+import re
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+import requests
+
+from src import config
+
+log = logging.getLogger(__name__)
 
 BASE_URL = "https://www.strava.com/api/v3"
+OAUTH_URL = "https://www.strava.com/oauth"
+REQUEST_TIMEOUT = 15
+PER_PAGE = 200
+MAX_PAGES = 10  # 2000 activities/year; protects the app's Strava rate limit
+KWH_PER_HOUSE_DAY = 9  # average household consumption per day
+EVEREST_HEIGHT_M = 8848
 
-def get_activities_for_last_year():
-    """VERSIÓ SIMPLIFICADA: 1 sola petició, sense paral·lelització innecessària"""
-    print(f"🔍 [DEBUG] Iniciant get_activities_for_last_year()")
-    
+
+class StravaError(Exception):
+    """Strava call failed. `code` is a stable string the frontend can show."""
+
+    def __init__(self, status: int, code: str):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+def _raise_for_status(r: requests.Response) -> None:
+    if r.status_code == 200:
+        return
+    log.warning("Strava %s returned %s", r.request.path_url.split("?")[0], r.status_code)
+    if r.status_code == 401:
+        raise StravaError(401, "strava_unauthorized")
+    if r.status_code == 429:
+        raise StravaError(503, "strava_rate_limited")
+    raise StravaError(502, "strava_unavailable")
+
+
+# --------------------------------------------------------------------------- #
+# OAuth
+# --------------------------------------------------------------------------- #
+def exchange_code(code: str) -> dict:
     try:
-        access_token = get_valid_token()
-        if not access_token:
-            print("🚨 [DEBUG] Token buit")
-            return []
-    except Exception as e:
-        print(f"🚨 [DEBUG] Error obtenint token: {e}")
-        return []
-    
+        r = requests.post(
+            f"{OAUTH_URL}/token",
+            data={
+                "client_id": config.STRAVA_CLIENT_ID,
+                "client_secret": config.STRAVA_CLIENT_SECRET,
+                "code": code,
+                "grant_type": "authorization_code",
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.RequestException:
+        raise StravaError(502, "strava_unavailable")
+    if r.status_code in (400, 401):
+        raise StravaError(400, "invalid_code")
+    _raise_for_status(r)
+    return r.json()
+
+
+def deauthorize(access_token: str) -> None:
+    """Revoke the app's access to the athlete's Strava account."""
+    try:
+        requests.post(
+            f"{OAUTH_URL}/deauthorize",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.RequestException:
+        log.warning("Strava deauthorize request failed")
+
+
+# --------------------------------------------------------------------------- #
+# Activities
+# --------------------------------------------------------------------------- #
+def default_wrapped_year(now: Optional[datetime] = None) -> int:
+    """The year a Wrapped covers: the current year, except in Jan/Feb when
+    people are still sharing the previous one."""
+    now = now or datetime.now(timezone.utc)
+    return now.year - 1 if now.month <= 2 else now.year
+
+
+def fetch_activities(access_token: str, year: int) -> list:
+    """All activities whose *local* start date falls in `year`."""
+    # Pad the UTC window by a day each side so time zones can't cut activities
+    # off, then filter exactly on the local start date.
+    after = int((datetime(year, 1, 1, tzinfo=timezone.utc) - timedelta(days=1)).timestamp())
+    before = int((datetime(year + 1, 1, 1, tzinfo=timezone.utc) + timedelta(days=1)).timestamp())
     headers = {"Authorization": f"Bearer {access_token}"}
-    
-    # Últim any
-    one_year_ago = int((datetime.now(timezone.utc) - timedelta(days=365)).timestamp())
-    
-    # 1 SOLA PETICIÓ amb per_page=200 (més que suficient per 135 activitats)
-    url = f"{BASE_URL}/athlete/activities?page=1&per_page=200&after={one_year_ago}"
-    print(f"🔍 [DEBUG] URL: {url}")
-    
-    try:
-        import time
-        start = time.time()
-        response = requests.get(url, headers=headers, timeout=15)
-        elapsed = time.time() - start
-        
-        print(f"📡 [DEBUG] Strava API respon en {elapsed:.1f}s - Status: {response.status_code}")
-        
-        if response.status_code != 200:
-            print(f"🚨 [DEBUG] Error {response.status_code}: {response.text[:200]}")
-            return []
-        
-        activities = response.json()
-        if not isinstance(activities, list):
-            print(f"🚨 [DEBUG] Resposta no és llista: {type(activities)}")
-            return []
-        
-        print(f"✅ [DEBUG] Obtingudes {len(activities)} activitats")
-        return activities
-        
-    except requests.exceptions.Timeout:
-        print("⏰ [DEBUG] TIMEOUT")
-        return []
-    except Exception as e:
-        print(f"🚨 [DEBUG] Error: {e}")
-        return []
 
-def get_wrapped_stats():
-    """
-    Versió OPTIMITZADA: Un sol pass per calcular totes les estadístiques
-    i evita múltiples iteracions sobre la llista.
-    """
-    activities = get_activities_for_last_year()
-    
-    if not activities:
-        return get_empty_stats()
-    
-    # Inicialitza totes les variables en una sola passada
-    stats = {
-        'total_distance': 0,
-        'total_time': 0,
-        'total_elevation': 0,
-        'total_watt_seconds': 0,
-        'total_kudos': 0,
-        'total_photos': 0,
-        'total_comments': 0,
-        'total_athlets': 0,
-        'total_prs': 0,
-        'sports_counter': Counter(),
-        'hour_counter': Counter(),
-        'max_kudos': 0,
-        'most_kudos_activity': None,
-        'total_activities': len(activities)
-    }
-    
-    # UN SOL BUCLE per calcular-ho tot
+    activities = []
+    for page in range(1, MAX_PAGES + 1):
+        try:
+            r = requests.get(
+                f"{BASE_URL}/athlete/activities",
+                headers=headers,
+                params={"after": after, "before": before, "page": page, "per_page": PER_PAGE},
+                timeout=REQUEST_TIMEOUT,
+            )
+        except requests.RequestException:
+            raise StravaError(502, "strava_unavailable")
+        _raise_for_status(r)
+        batch = r.json()
+        if not isinstance(batch, list):
+            raise StravaError(502, "strava_unavailable")
+        activities.extend(batch)
+        if len(batch) < PER_PAGE:
+            break
+    else:
+        log.info("Hit MAX_PAGES (%s) while fetching activities", MAX_PAGES)
+
+    return [a for a in activities if str(a.get("start_date_local", "")).startswith(str(year))]
+
+
+def get_wrapped_stats(access_token: str, year: int) -> dict:
+    return compute_stats(fetch_activities(access_token, year))
+
+
+# --------------------------------------------------------------------------- #
+# Statistics
+# --------------------------------------------------------------------------- #
+SPORT_NAMES_CA = {
+    "Run": "Córrer", "TrailRun": "Trail", "VirtualRun": "Cinta",
+    "Ride": "Ciclisme", "MountainBikeRide": "BTT", "GravelRide": "Gravel",
+    "EBikeRide": "Bici elèctrica", "EMountainBikeRide": "BTT elèctrica",
+    "VirtualRide": "Rodets", "Velomobile": "Velomòbil", "Handcycle": "Handbike",
+    "Walk": "Caminar", "Hike": "Excursionisme", "Wheelchair": "Cadira de rodes",
+    "Swim": "Natació", "Rowing": "Rem", "VirtualRow": "Rem indoor",
+    "Canoeing": "Piragüisme", "Kayaking": "Caiac", "StandUpPaddling": "Paddle surf",
+    "Surfing": "Surf", "Kitesurf": "Kitesurf", "Windsurf": "Windsurf", "Sail": "Vela",
+    "AlpineSki": "Esquí", "BackcountrySki": "Esquí de muntanya", "NordicSki": "Esquí de fons",
+    "Snowboard": "Snowboard", "Snowshoe": "Raquetes de neu", "IceSkate": "Patinatge sobre gel",
+    "InlineSkate": "Patins en línia", "Skateboard": "Skate", "RollerSki": "Esquí roller",
+    "RockClimbing": "Escalada", "WeightTraining": "Gimnàs", "Workout": "Entrenament",
+    "Crossfit": "Crossfit", "HighIntensityIntervalTraining": "HIIT", "Yoga": "Ioga",
+    "Pilates": "Pilates", "Elliptical": "El·líptica", "StairStepper": "Escales",
+    "Soccer": "Futbol", "Tennis": "Tennis", "Padel": "Pàdel", "Badminton": "Bàdminton",
+    "Squash": "Esquaix", "TableTennis": "Tennis taula", "Pickleball": "Pickleball",
+    "Racquetball": "Raquetbol", "Golf": "Golf",
+}
+
+
+def sport_name(sport_type: Optional[str]) -> Optional[str]:
+    if not sport_type:
+        return None
+    # Unknown types: "SomeNewSport" -> "Some New Sport"
+    return SPORT_NAMES_CA.get(sport_type) or re.sub(r"(?<!^)(?=[A-Z])", " ", sport_type)
+
+
+def fmt_num(value: float, decimals: int = 0) -> str:
+    """Catalan number format: 12.345,6"""
+    s = f"{value:,.{decimals}f}"
+    return s.replace(",", "\x00").replace(".", ",").replace("\x00", ".")
+
+
+DISTANCE_COMPARISONS = [  # (minimum km, text) – every trip starts in Barcelona
+    (14000, "Gairebé mitja volta al món"),
+    (8000, "Barcelona - Tòquio"),
+    (4000, "Barcelona - Nova York"),
+    (2000, "Barcelona - Moscou"),
+    (1000, "Barcelona - Berlín"),
+    (600, "Barcelona - París"),
+    (300, "Barcelona - Madrid"),
+    (150, "Barcelona - Perpinyà"),
+    (50, "Barcelona - Girona"),
+    (20, "Barcelona - Mataró"),
+    (0.001, "Una volta a la Diagonal"),
+]
+
+
+def distance_comparison(total_km: float) -> str:
+    for minimum, text in DISTANCE_COMPARISONS:
+        if total_km >= minimum:
+            return text
+    return "Cap activitat"
+
+
+def social_ratio(total_athletes: int, total_activities: int) -> str:
+    """Average group size per activity (Strava's athlete_count includes you)."""
+    if total_activities <= 0:
+        return "Solo"
+    avg_group = total_athletes / total_activities
+    if avg_group <= 1.75:
+        return "Solo"
+    if avg_group <= 2.75:
+        return "Duo"
+    if avg_group <= 3.75:
+        return "Trio"
+    return "Group"
+
+
+def training_time_profile(hour_counter: Counter) -> str:
+    if not hour_counter:
+        return "Matiner"
+    dominant = hour_counter.most_common(1)[0][0]
+    return {"morning": "Matiner", "afternoon": "De tardes", "night": "Nocturn"}[dominant]
+
+
+def compute_stats(activities: list) -> dict:
+    total_distance_m = 0.0
+    total_time_s = 0
+    total_elevation_m = 0.0
+    total_kj = 0.0
+    total_kudos = total_photos = total_comments = total_prs = 0
+    total_athletes = total_mates = 0
+    sports = Counter()
+    hours = Counter()
+    top_activity = None
+
     for a in activities:
-        # Distància
-        stats['total_distance'] += a.get("distance", 0)
-        
-        # Temps
-        moving_time = a.get("moving_time", 0)
-        stats['total_time'] += moving_time
-        
-        # Elevació
-        stats['total_elevation'] += a.get("total_elevation_gain", 0)
-        
-        # Watts → kWh
-        watts = a.get("weighted_average_watts")
-        if watts:
-            stats['total_watt_seconds'] += watts * moving_time
-        
-        # Social
-        kudos = a.get("kudos_count", 0)
-        stats['total_kudos'] += kudos
-        if kudos > stats['max_kudos']:
-            stats['max_kudos'] = kudos
-            stats['most_kudos_activity'] = a
-        
-        stats['total_photos'] += a.get("total_photo_count", 0)
-        stats['total_comments'] += a.get("comment_count", 0)
-        stats['total_athlets'] += a.get("athlete_count", 0)
-        stats['total_prs'] += a.get("pr_count", 0)
-        
-        # Esports
-        sport = a.get("sport_type", "Unknown")
-        if sport != "Unknown":
-            stats['sports_counter'][sport] += 1
-        
-        # Hora de l'activitat
-        if "start_date" in a:
+        moving_time = a.get("moving_time") or 0
+        total_distance_m += a.get("distance") or 0
+        total_time_s += moving_time
+        total_elevation_m += a.get("total_elevation_gain") or 0
+
+        # Mechanical work. Strava reports kilojoules for rides (measured or
+        # estimated); fall back to weighted power × time when only that exists.
+        if a.get("kilojoules"):
+            total_kj += a["kilojoules"]
+        elif a.get("weighted_average_watts"):
+            total_kj += a["weighted_average_watts"] * moving_time / 1000
+
+        kudos = a.get("kudos_count") or 0
+        total_kudos += kudos
+        if top_activity is None or kudos > (top_activity.get("kudos_count") or 0):
+            top_activity = a
+
+        total_photos += a.get("total_photo_count") or 0
+        total_comments += a.get("comment_count") or 0
+        total_prs += a.get("pr_count") or 0
+        athletes = max(a.get("athlete_count") or 1, 1)
+        total_athletes += athletes
+        total_mates += athletes - 1
+
+        if a.get("sport_type"):
+            sports[a["sport_type"]] += 1
+
+        # start_date_local is the wall-clock time where the activity happened.
+        local = a.get("start_date_local")
+        if local:
             try:
-                dt = datetime.fromisoformat(a["start_date"].replace("Z", "+00:00"))
-                hour = dt.hour
+                hour = datetime.fromisoformat(local.replace("Z", "")).hour
+            except ValueError:
+                hour = None
+            if hour is not None:
                 if 5 <= hour < 12:
-                    stats['hour_counter']["morning"] += 1
+                    hours["morning"] += 1
                 elif 12 <= hour < 19:
-                    stats['hour_counter']["afternoon"] += 1
+                    hours["afternoon"] += 1
                 else:
-                    stats['hour_counter']["night"] += 1
-            except:
-                pass
-    
-    # CÀLCULS FINALS
-    total_distance_km = stats['total_distance'] / 1000
-    total_time_minutes = stats['total_time'] / 60
-    total_time_days = total_time_minutes / (60 * 24)
-    total_energy_kwh = round(stats['total_watt_seconds'] / 3_600_000, 2)
-    
-    # Esport dominant
-    dominant_sport = "Unknown"
-    sport_podium_list = []
-    if stats['sports_counter']:
-        dominant_sport = stats['sports_counter'].most_common(1)[0][0]
-        sport_podium_list = stats['sports_counter'].most_common(3)
-    
-    # Temps preferit
-    training_profile = "Matiner"
-    if stats['hour_counter']:
-        dominant_hour = stats['hour_counter'].most_common(1)[0][0]
-        mapping = {"morning": "Matiner", "afternoon": "De tardes", "night": "Nocturn"}
-        training_profile = mapping.get(dominant_hour, "Matiner")
-    
-    # Construcció del podium
-    podium_data = {"first": {"sport": None, "count": 0},
-                   "second": {"sport": None, "count": 0},
-                   "third": {"sport": None, "count": 0}}
-    
-    for i, (sport, count) in enumerate(sport_podium_list[:3]):
-        key = ["first", "second", "third"][i]
-        podium_data[key] = {"sport": sport, "count": count}
-    
-    # Retorna el diccionari final (igual que abans)
+                    hours["night"] += 1
+
+    n = len(activities)
+    total_km = total_distance_m / 1000
+    total_minutes = total_time_s / 60
+    total_kwh = total_kj / 3600
+
+    podium = {"first": {"sport": None, "count": 0},
+              "second": {"sport": None, "count": 0},
+              "third": {"sport": None, "count": 0}}
+    for key, (sport, count) in zip(podium, sports.most_common(3)):
+        podium[key] = {"sport": sport_name(sport), "count": count}
+
+    has_kudos = top_activity is not None and (top_activity.get("kudos_count") or 0) > 0
+
     return {
-        "activities_last_year": str(stats['total_activities']) + " Activitats",
-        "total_distance_km": str(round(total_distance_km, 1)) + " Km",
-        "distance_comparasion": distance_statistics(total_distance_km),
-        "total_time_minutes": str(int(total_time_minutes)) + " min",
-        "total_time_days": str(round(total_time_days, 2)) + " dies",
-        "total_elevation_m": str(int(stats['total_elevation'])) + " m",
-        "everest_equivalent": everest_equivalents(stats['total_elevation']),
-        "dominant_sport": dominant_sport,
-        "sports_practiced": len(stats['sports_counter']),
-        "sport_podium": podium_data,
-        "total_energy_kwh": str(total_energy_kwh) + " kWh",
-        "house_power_days": str(round((total_energy_kwh/9), 1)) + " dies",
+        "activities_count": n,
+        "activities_last_year": f"{fmt_num(n)} Activitats",
+        "total_distance_km": f"{fmt_num(total_km, 1)} Km",
+        "distance_comparasion": distance_comparison(total_km),
+        "total_time_minutes": f"{fmt_num(total_minutes)} min",
+        "total_time_days": f"{fmt_num(total_minutes / 1440, 2)} dies",
+        "total_elevation_m": f"{fmt_num(total_elevation_m)} m",
+        "everest_equivalent": fmt_num(total_elevation_m / EVEREST_HEIGHT_M, 2),
+        "dominant_sport": podium["first"]["sport"],
+        "sports_practiced": len(sports),
+        "sport_podium": podium,
+        "total_energy_kwh": f"{fmt_num(total_kwh, 2)} kWh",
+        "house_power_days": f"{fmt_num(total_kwh / KWH_PER_HOUSE_DAY, 1)} dies",
         "most_kudos_activity": {
-            "name": stats['most_kudos_activity'].get("name") if stats['most_kudos_activity'] else None,
-            "kudos": stats['most_kudos_activity'].get("kudos_count") if stats['most_kudos_activity'] else 0
+            "name": top_activity.get("name") if has_kudos else None,
+            "kudos": top_activity.get("kudos_count") if has_kudos else 0,
         },
-        "total_prs": stats['total_prs'],
-        "total_kudos": stats['total_kudos'],
-        "total_photos": stats['total_photos'],
-        "total_comments": stats['total_comments'],
-        "social_ratio": social_ratio(stats['total_athlets'], stats['total_activities']),
-        "train_time": training_profile,
+        "total_prs": total_prs,
+        "total_kudos": total_kudos,
+        "total_photos": total_photos,
+        "total_comments": total_comments,
+        "total_mates": total_mates,
+        "social_ratio": social_ratio(total_athletes, n),
+        "train_time": training_time_profile(hours),
     }
-
-def get_empty_stats():
-    """Retorna estadístiques buides per a usuaris sense activitats"""
-    return {
-        "activities_last_year": "0 Activitats",
-        "total_distance_km": "0.0 Km",
-        "distance_comparasion": "Cap activitat",
-        "total_time_minutes": "0 min",
-        "total_time_days": "0 dies",
-        "total_elevation_m": "0 m",
-        "everest_equivalent": 0.0,
-        "dominant_sport": None,
-        "sports_practiced": 0,
-        "sport_podium": {"first": {"sport": None, "count": 0}, "second": {"sport": None, "count": 0}, "third": {"sport": None, "count": 0}},
-        "total_energy_kwh": "0 kWh",
-        "house_power_days": "0 dies",
-        "most_kudos_activity": {"name": None, "kudos": 0},
-        "total_prs": 0,
-        "total_kudos": 0,
-        "total_photos": 0,
-        "total_comments": 0,
-        "social_ratio": "Solo",
-        "train_time": "Matiner",
-    }
-
-def distance_statistics(total_distance_km):
-    """
-    Calculates a distance comparacion always starting from Barcelona.
-    :param total_distance_km: The total of km performed in last year activities.
-    :return: Returns the a string of the route.
-    """
-    if total_distance_km >= 50  and total_distance_km <= 150:
-        distance_comp = "Barcelona - Girona"
-    elif total_distance_km >= 150  and total_distance_km <= 300:
-        distance_comp = "Barcelona - Perpinyà"
-    elif total_distance_km >= 300  and total_distance_km <= 600:
-        distance_comp = "Barcelona - Madrid"
-    elif total_distance_km >= 600  and total_distance_km <= 1000:
-        distance_comp = "Barcelona - Paris"
-    elif total_distance_km >= 1000  and total_distance_km <= 2000:
-        distance_comp = "Barcelona - Berlin"
-    elif total_distance_km >= 2000  and total_distance_km <= 4000:
-        distance_comp = "Barcelona - Moscou"
-    elif total_distance_km >= 4000  and total_distance_km <= 8000:
-        distance_comp = "Barcelona - Nova York"
-    elif total_distance_km >= 8000  and total_distance_km <= 14000:
-        distance_comp = "Barcelona - Tòquio"
-    else:
-        "Gairebé mitja volta al món."
-    return distance_comp
-
-def everest_equivalents(total_elevation_m, everest_height_m=8848):
-    """
-    Calculates how many 'Everests' are equal to your total elevation.
-    :param total_elevation_m: Total elevation in last year activties.
-    :param everest_height_m: Everest height in meters (default 8848).
-    :return: Returns the amount of Everests as a float number
-    """
-    if everest_height_m <= 0:
-        raise ValueError("The total elevation must be a positive number")
-
-    result = round((total_elevation_m / everest_height_m),2)
-
-    return result
-
-def social_ratio(total_athlets, total_activities):
-    """
-    Calculates the social ratio in your activities that describe if you performed 
-    the actvities mostly alone (f.e. between 1-1.75) in pairs, trios or groups.
-    :param total_athlets: Total athlets count in all the activties
-    :param total_activities: The number of activities.
-    :return: Returns the social ratio.
-    """
-    social_ratio = round((total_athlets - total_activities)/total_activities,2)
-
-    if social_ratio <= 1.75:
-        result = "Solo"
-    elif social_ratio >= 1.75 and social_ratio <=2.75:
-        result = "Duo"
-    elif social_ratio >= 2.75 and social_ratio <= 3.75:
-        result = "Trio"
-    else:
-        result = "Group"
-    return result
-
-def sport_podium(sport_data):
-    podium_data = {
-    "first":  {"sport": None, "count": 0},
-    "second": {"sport": None, "count": 0},
-    "third":  {"sport": None, "count": 0},
-    }
-
-    podium = sport_data.most_common(3)
-
-    if len(podium) > 0:
-        podium_data["first"] = {"sport": podium[0][0], "count": podium[0][1]}
-    if len(podium) > 1:
-        podium_data["second"] = {"sport": podium[1][0], "count": podium[1][1]}
-    if len(podium) > 2:
-        podium_data["third"] = {"sport": podium[2][0], "count": podium[2][1]}
-    
-    return podium_data
-
-def training_time_profile(activities):
-    """
-    activities: iterable d'activitats Strava amb camp 'start_date'
-    retorna: string descriptiu (ex: 'Matiner', 'De tardes', 'Nocturn')
-    """
-
-    if not activities:
-        return None
-
-    counter = Counter()
-
-    for act in activities:
-        start_date = act.get("start_date")
-        if not start_date:
-            continue
-
-        # Parse ISO 8601 UTC
-        dt = datetime.fromisoformat(start_date.replace("Z", "+00:00"))
-        hour = dt.hour
-
-        if 5 <= hour < 12:
-            counter["morning"] += 1
-        elif 12 <= hour < 19:
-            counter["afternoon"] += 1
-        else:
-            counter["night"] += 1
-
-    if not counter:
-        return None
-
-    dominant = counter.most_common(1)[0][0]
-
-    # Text final (ja en l’idioma que vulguis)
-    mapping = {
-        "morning": "Matiner",
-        "afternoon": "De tardes",
-        "night": "Nocturn",
-    }
-    return mapping[dominant]
